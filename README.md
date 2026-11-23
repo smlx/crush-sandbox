@@ -4,11 +4,12 @@ An ephemeral [systemd-run](https://www.freedesktop.org/software/systemd/man/late
 
 ## Features
 
-- Run `crush` in a systemd-run sandbox that restricts access to your system and most paths in `$HOME` outside the local working directory.
-- Configurable filtering of dbus comms to e.g. support desktop notifications while restricting access to the user keyring.
-- Automatically handle common config/state dirs, environment variables like `SSH_AUTH_SOCK`, and other necessary config files.
+- Run `crush` (or `claude`) in a `systemd-run --user` sandbox that isolates the filesystem, `/run/user/$UID` sockets, PID visibility, and baseline resources (`TasksMax=256`, `MemoryMax=8G`, `UMask=0077`).
+- Masks `/run/user/$UID` with a read-only `tmpfs` and hides `/run/docker.sock` and `/run/podman`, exposing only a filtered `xdg-dbus-proxy` socket (for desktop notifications) and a validated `SSH_AUTH_SOCK` (when set to an existing socket).
+- Keeps CLI policy directories read-only (`~/.config/crush`, `~/.config/git`, and `~/.config/claude/{settings.json,hooks,commands,agents}`) while allowing writes to the project directory, mutable CLI state, `~/.cache`, and optional `~/.ansible` / `~/go` directories.
 - Support API keys from various providers either predefined in an environment variable or dynamically loaded from a password manager.
-- Mount additional paths as arguments to provide read-only access to other directories.
+- Mount additional paths as arguments to provide read-only access to other directories (validated with `realpath -e` and blocked for sensitive host directories like `~/.ssh`, `~/.gnupg`, `~/.aws`, and `~/.config/systemd`).
+- Filters inherited `systemd --user` environment variables with `PassEnvironment` and `UnsetEnvironment`.
 
 ## Prerequisites
 
@@ -63,4 +64,9 @@ mcp add github \
 
 ## Gotchas & Limitations
 
-- Execution in `$HOME` is blocked to prevent sensitive data exposure. The crush sandbox is designed to run in project directories only.
+- Execution in `/`, `$HOME`, or broad parent directories (e.g. `~/dev`, `~/src`, `~/projects`, `~/work`, `~/code`) is blocked to prevent sensitive data exposure. Optionally set `SANDBOX_ALLOWED_ROOTS` (colon-separated) to enforce an explicit workspace allowlist.
+- Paths containing whitespace or `:` are rejected because `systemd` `BindPaths=` / `BindReadOnlyPaths=` use them as delimiters.
+- `SSH_AUTH_SOCK` is forwarded by default when set to a valid Unix socket, omitted cleanly when unset or empty, and rejected (fail closed) if set to an invalid path.
+- Debug logging in `crush` is opt-in: set `CRUSH_SANDBOX_DEBUG=1` or pass `-- --debug`.
+- Neovim (`~/.config/nvim`, `~/.local/{share,state}/nvim`) and Docker (`~/.docker`, `/run/docker.sock`) are not mounted into the sandbox.
+- On `systemd` 258+, `PrivatePIDs=yes` is enabled automatically alongside `ProtectProc=invisible` and `ProcSubset=pid`.

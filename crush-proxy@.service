@@ -4,6 +4,9 @@ BindsTo=crush-sandbox-%i.service
 StopWhenUnneeded=true
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=all
 RuntimeDirectory=crush-sandbox-%i-bus
-ExecStart=/usr/bin/xdg-dbus-proxy unix:path=%t/bus %t/crush-sandbox-%i-bus/bus --filter --see=org.freedesktop.Notifications --talk=org.freedesktop.Notifications
+RuntimeDirectoryMode=0700
+ExecStart=/bin/sh -eu -c 'sock="%t/crush-sandbox-%i-bus/bus"; rm -f "$sock"; /usr/bin/xdg-dbus-proxy "unix:path=%t/bus" "$sock" --filter --see=org.freedesktop.Notifications --talk=org.freedesktop.Notifications & pid=$!; i=0; while [ ! -S "$sock" ]; do if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; exit 1; fi; i=$((i + 1)); if [ "$i" -ge 100 ]; then kill "$pid" 2>/dev/null || true; exit 1; fi; sleep 0.05; done; /usr/bin/systemd-notify --ready --status="DBus proxy ready"; trap "kill $pid 2>/dev/null || true" TERM INT; wait "$pid"'
+TimeoutStartSec=10

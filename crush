@@ -9,8 +9,73 @@ dim='\033[2m'
 bold='\033[1m'
 reset='\033[0m'
 
-# bind mounting home would expose sensitive credentials and dotfiles
-[ "$(realpath "$PWD")" = "$(realpath "$HOME")" ] && echo -e "${red}🛑 Not starting crush in $HOME.${reset}" && exit 1
+# Resolve host-side utilities via a trusted PATH before containment starts
+HOST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SANDBOX_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+if [ -d "$HOME/go/bin" ]; then
+	SANDBOX_PATH="$HOME/go/bin:$SANDBOX_PATH"
+fi
+
+die() {
+	echo -e "${red}🛑 $*${reset}" >&2
+	exit 1
+}
+
+validate_bind_path() {
+	local path="$1"
+	local label="$2"
+	case "$path" in
+	*[[:space:]]* | *:* | *$'\n'*)
+		die "${label} contains whitespace or ':' which is not safely supported by systemd BindPaths: ${path}"
+		;;
+	esac
+}
+
+is_same_or_subpath() {
+	local path="$1"
+	local base="$2"
+	[ "$path" = "$base" ] || [[ "$path" == "$base/"* ]]
+}
+
+HOME_REAL="$(PATH="$HOST_PATH" realpath -e "$HOME")"
+PWD_REAL="$(PATH="$HOST_PATH" realpath -e "$PWD")"
+
+# Reject filesystem root, $HOME, and system top-level directories
+if [ "$PWD_REAL" = "/" ] || [ "$PWD_REAL" = "$HOME_REAL" ]; then
+	die "Not starting crush in ${PWD_REAL}."
+fi
+
+# Reject direct parent directories that commonly contain multiple unrelated projects
+case "$PWD_REAL" in
+"$HOME_REAL/dev" | "$HOME_REAL/src" | "$HOME_REAL/projects" | "$HOME_REAL/work" | "$HOME_REAL/code" | "/home" | "/tmp" | "/var" | "/etc" | "/usr")
+	die "Refusing to start crush in broad directory ${PWD_REAL}; run from a specific project directory."
+	;;
+esac
+
+# Optional allowlist of approved workspace roots (colon-separated)
+if [ -n "${SANDBOX_ALLOWED_ROOTS:-}" ]; then
+	allowed=0
+	IFS=":" read -r -a allowed_roots <<<"$SANDBOX_ALLOWED_ROOTS"
+	for root in "${allowed_roots[@]}"; do
+		[ -z "$root" ] && continue
+		if root_real="$(PATH="$HOST_PATH" realpath -e "$root" 2>/dev/null)"; then
+			if [[ "$PWD_REAL" == "$root_real/"* ]]; then
+				allowed=1
+				break
+			fi
+		fi
+	done
+	if [ "$allowed" -ne 1 ]; then
+		die "Working directory ${PWD_REAL} is outside SANDBOX_ALLOWED_ROOTS."
+	fi
+fi
+
+validate_bind_path "$PWD_REAL" "Working directory"
+
+# Warn when running inside a linked Git worktree whose shared metadata lives outside $PWD
+if [ -f "$PWD_REAL/.git" ]; then
+	echo -e "${yellow}⚠️ Linked Git worktree detected (.git is a file). Shared git metadata outside ${PWD_REAL} will not be writable unless explicitly mounted.${reset}" >&2
+fi
 
 KEY_CONFIGS=()
 
@@ -98,6 +163,46 @@ interactive_menu() {
 	done
 }
 
+# usage: crush [readonly-path...] [-- crush-args...]
+# Parse and validate arguments before interactive menu so invalid invocations fail fast
+EXTRA_BINDS=()
+CRUSH_ARGS=()
+BLOCKED_EXTRA_PATHS=(
+	"$HOME_REAL"
+	"$HOME_REAL/.ssh"
+	"$HOME_REAL/.gnupg"
+	"$HOME_REAL/.aws"
+	"$HOME_REAL/.config/systemd"
+	"$HOME_REAL/.local/bin"
+	"/"
+	"/etc"
+	"/run"
+)
+
+while [ "$#" -gt 0 ]; do
+	if [ "$1" = "--" ]; then
+		shift
+		CRUSH_ARGS=("$@")
+		break
+	fi
+	if ! resolved="$(PATH="$HOST_PATH" realpath -e "$1" 2>/dev/null)"; then
+		die "Extra read-only path does not exist: $1"
+	fi
+	validate_bind_path "$resolved" "Extra bind path"
+	for blocked in "${BLOCKED_EXTRA_PATHS[@]}"; do
+		if [ "$resolved" = "$blocked" ]; then
+			die "Refusing to mount sensitive path: $resolved"
+		fi
+		if [ "$blocked" != "$HOME_REAL" ] && [ "$blocked" != "/" ] && [ "$blocked" != "/etc" ] && [ "$blocked" != "/run" ]; then
+			if is_same_or_subpath "$resolved" "$blocked"; then
+				die "Refusing to mount sensitive path: $resolved"
+			fi
+		fi
+	done
+	EXTRA_BINDS+=("--property=BindReadOnlyPaths=${resolved}")
+	shift
+done
+
 interactive_menu
 
 ENV_ARGS=()
@@ -108,53 +213,94 @@ for item in "${KEY_CONFIGS[@]}"; do
 	fi
 done
 
-# usage: crush [readonly-path...] [-- crush-args...]
-EXTRA_BINDS=()
-CRUSH_ARGS=()
-while [ "$#" -gt 0 ]; do
-	if [ "$1" = "--" ]; then
-		shift
-		CRUSH_ARGS=("$@")
-		break
+# Pre-create required mutable CLI state directories so BindPaths never fails on first run
+PATH="$HOST_PATH" mkdir -p \
+	"$HOME_REAL/.local/share/crush" \
+	"$HOME_REAL/.local/state/crush" \
+	"$HOME_REAL/.cache"
+
+BIND_ARGS=()
+RO_BIND_ARGS=()
+
+# Writable mounts: workspace, CLI mutable state, and retained host caches/tool dirs
+BIND_ARGS+=("--property=BindPaths=${PWD_REAL}")
+BIND_ARGS+=("--property=BindPaths=${HOME_REAL}/.local/share/crush")
+BIND_ARGS+=("--property=BindPaths=${HOME_REAL}/.local/state/crush")
+BIND_ARGS+=("--property=BindPaths=${HOME_REAL}/.cache")
+
+for opt_rw in "$HOME_REAL/.ansible" "$HOME_REAL/go"; do
+	if [ -e "$opt_rw" ]; then
+		validate_bind_path "$opt_rw" "Writable bind path"
+		BIND_ARGS+=("--property=BindPaths=${opt_rw}")
 	fi
-	EXTRA_BINDS+=("--property=BindReadOnlyPaths=$(realpath "$1")")
-	shift
 done
 
-SESSION_ID="$(basename "$PWD")-$RANDOM"
+# Read-only policy and config mounts (keeps crushrc, hooks, skills, commands, and git config immutable)
+for opt_ro in "$HOME_REAL/.config/crush" "$HOME_REAL/.config/git"; do
+	if [ -e "$opt_ro" ]; then
+		validate_bind_path "$opt_ro" "Read-only bind path"
+		RO_BIND_ARGS+=("--property=BindReadOnlyPaths=${opt_ro}")
+	fi
+done
+
+# Keep SSH_AUTH_SOCK enabled by default when set to a valid socket; omit cleanly if unset/empty; fail closed if invalid
+SSH_ENV_ARGS=()
+if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+	if ! SSH_SOCK_REAL="$(PATH="$HOST_PATH" realpath -e "$SSH_AUTH_SOCK" 2>/dev/null)" || [ ! -S "$SSH_SOCK_REAL" ]; then
+		die "SSH_AUTH_SOCK is set to an invalid or non-socket path: ${SSH_AUTH_SOCK}"
+	fi
+	validate_bind_path "$SSH_SOCK_REAL" "SSH_AUTH_SOCK"
+	BIND_ARGS+=("--property=BindPaths=${SSH_SOCK_REAL}")
+	SSH_ENV_ARGS+=("--setenv=SSH_AUTH_SOCK=${SSH_SOCK_REAL}")
+fi
+
+# Generate a sanitized, high-entropy session ID for systemd unit names and RuntimeDirectory
+RAW_SLUG="$(PATH="$HOST_PATH" basename "$PWD_REAL" | PATH="$HOST_PATH" tr -cs 'A-Za-z0-9._-' '-' | PATH="$HOST_PATH" sed 's/^-*//; s/-*$//' | PATH="$HOST_PATH" cut -c1-32)"
+[ -z "$RAW_SLUG" ] && RAW_SLUG="workspace"
+RAND_HEX="$(PATH="$HOST_PATH" tr -d '-' </proc/sys/kernel/random/uuid | PATH="$HOST_PATH" cut -c1-12)"
+SESSION_ID="${RAW_SLUG}-${RAND_HEX}"
 UNIT_NAME="crush-sandbox-${SESSION_ID}"
 PROXY_UNIT="crush-proxy@${SESSION_ID}"
 PROXY_BUS="/run/user/$UID/crush-sandbox-${SESSION_ID}-bus/bus"
 
+# Detect PrivatePIDs support (systemd >= 258)
+SYSTEMD_VERSION="$(PATH="$HOST_PATH" systemctl --version | PATH="$HOST_PATH" awk 'NR==1 {print $2}')"
+EXTRA_SANDBOX_PROPS=()
+if [ -n "$SYSTEMD_VERSION" ] && [ "$SYSTEMD_VERSION" -ge 258 ] 2>/dev/null; then
+	EXTRA_SANDBOX_PROPS+=("--property=PrivatePIDs=yes")
+fi
+
+# Opt-in debug logging via CRUSH_SANDBOX_DEBUG=1 or explicit --debug in CRUSH_ARGS
+DEBUG_ARGS=()
+if [ "${CRUSH_SANDBOX_DEBUG:-0}" = "1" ]; then
+	DEBUG_ARGS+=("--debug")
+fi
+
 # execute crush in a sandbox
 # see: man systemd-run systemd.exec systemd.resource-control
-exec systemd-run \
+exec /usr/bin/systemd-run \
 	--collect \
 	--pty \
 	--same-dir \
-	"${ENV_ARGS[@]}" \
+	--property="PassEnvironment=HOME LANG LC_ALL LC_CTYPE TERM COLORTERM" \
+	--property="UnsetEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK SSH_AGENT_PID GPG_AGENT_INFO XDG_SESSION_ID SYSTEMD_EXEC_PID INVOCATION_ID JOURNAL_STREAM" \
+	--setenv=DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$UID/bus" \
+	--setenv=XDG_RUNTIME_DIR="/run/user/$UID" \
 	--setenv=APPIMAGE_EXTRACT_AND_RUN=1 \
 	--setenv=EDITOR="${EDITOR:-}" \
-	--setenv=PATH="$PATH" \
-	--setenv=SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+	--setenv=PATH="$SANDBOX_PATH" \
+	"${SSH_ENV_ARGS[@]}" \
+	"${ENV_ARGS[@]}" \
 	--unit="$UNIT_NAME" \
 	--user \
 	--property=Requires="${PROXY_UNIT}.service" \
 	--property=After="${PROXY_UNIT}.service" \
-	--property=BindPaths="$HOME/.ansible" \
-	--property=BindPaths="$HOME/.cache" \
-	--property=BindPaths="$HOME/.config/crush" \
-	--property=BindPaths="$HOME/.docker" \
-	--property=BindPaths="$HOME/.local/share/crush" \
-	--property=BindPaths="$HOME/.local/share/nvim" \
-	--property=BindPaths="$HOME/.local/state/crush" \
-	--property=BindPaths="$HOME/.local/state/nvim" \
-	--property=BindPaths="$HOME/go" \
-	--property=BindPaths="$PWD" \
-	--property=BindPaths="$SSH_AUTH_SOCK" \
+	--property=TemporaryFileSystem="/run/user/$UID:ro" \
+	--property=InaccessiblePaths="-/run/docker.sock -/run/podman" \
 	--property=BindPaths="$PROXY_BUS:/run/user/$UID/bus" \
-	--property=BindReadOnlyPaths="$HOME/.config/git" \
-	--property=BindReadOnlyPaths="$HOME/.config/nvim" \
+	"${BIND_ARGS[@]}" \
+	"${RO_BIND_ARGS[@]}" \
+	"${EXTRA_BINDS[@]}" \
 	--property=CapabilityBoundingSet= \
 	--property=LockPersonality=true \
 	--property=NoNewPrivileges=true \
@@ -168,12 +314,18 @@ exec systemd-run \
 	--property=ProtectKernelLogs=true \
 	--property=ProtectKernelModules=true \
 	--property=ProtectKernelTunables=true \
+	--property=ProtectProc=invisible \
+	--property=ProcSubset=pid \
 	--property=ProtectSystem=strict \
+	--property=RestrictAddressFamilies="AF_UNIX AF_INET AF_INET6" \
 	--property=RestrictNamespaces=true \
 	--property=RestrictRealtime=true \
 	--property=RestrictSUIDSGID=true \
 	--property=SystemCallArchitectures=native \
 	--property=SystemCallErrorNumber=EPERM \
 	--property=SystemCallFilter=@system-service \
-	"${EXTRA_BINDS[@]}" \
-	/usr/local/libexec/crush --debug "${CRUSH_ARGS[@]}"
+	--property=UMask=0077 \
+	--property=TasksMax=256 \
+	--property=MemoryMax=8G \
+	"${EXTRA_SANDBOX_PROPS[@]}" \
+	/usr/local/libexec/crush "${DEBUG_ARGS[@]}" "${CRUSH_ARGS[@]}"
