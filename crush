@@ -25,7 +25,7 @@ done < <(compgen -A function crush_api_key_command_ || true)
 while IFS= read -r func; do
 	[ "$func" = "" ] && continue
 	suffix="${func#github_pat_command_}"
-	KEY_CONFIGS+=("GITHUB_PAT:${func}:GitHub PAT ${suffix}:Other Credentials:")
+	KEY_CONFIGS+=("GH_TOKEN:${func}:GitHub PAT ${suffix}:Other Credentials:")
 done < <(compgen -A function github_pat_command_ || true)
 
 interactive_menu() {
