@@ -108,9 +108,17 @@ for item in "${KEY_CONFIGS[@]}"; do
 	fi
 done
 
+# usage: crush [readonly-path...] [-- crush-args...]
 EXTRA_BINDS=()
-for path in "$@"; do
-	EXTRA_BINDS+=("--property=BindReadOnlyPaths=$(realpath "$path")")
+CRUSH_ARGS=()
+while [ "$#" -gt 0 ]; do
+	if [ "$1" = "--" ]; then
+		shift
+		CRUSH_ARGS=("$@")
+		break
+	fi
+	EXTRA_BINDS+=("--property=BindReadOnlyPaths=$(realpath "$1")")
+	shift
 done
 
 SESSION_ID="$(basename "$PWD")-$RANDOM"
@@ -168,4 +176,4 @@ exec systemd-run \
 	--property=SystemCallErrorNumber=EPERM \
 	--property=SystemCallFilter=@system-service \
 	"${EXTRA_BINDS[@]}" \
-	/usr/local/libexec/crush --debug
+	/usr/local/libexec/crush --debug "${CRUSH_ARGS[@]}"
