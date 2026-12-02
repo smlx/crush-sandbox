@@ -11,7 +11,7 @@ reset='\033[0m'
 
 # Resolve host-side utilities via a trusted PATH before containment starts
 HOST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-SANDBOX_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SANDBOX_PATH="/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 if [ -d "$HOME/go/bin" ]; then
 	SANDBOX_PATH="$HOME/go/bin:$SANDBOX_PATH"
 fi
