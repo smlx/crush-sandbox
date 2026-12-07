@@ -11,10 +11,7 @@ reset='\033[0m'
 
 # Resolve host-side utilities via a trusted PATH before containment starts
 HOST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-SANDBOX_PATH="/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-if [ -d "$HOME/go/bin" ]; then
-	SANDBOX_PATH="$HOME/go/bin:$SANDBOX_PATH"
-fi
+SANDBOX_PATH="/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/go/bin"
 
 die() {
 	echo -e "${red}🛑 $*${reset}" >&2
@@ -53,11 +50,11 @@ case "$PWD_REAL" in
 esac
 
 # Optional allowlist of approved workspace roots (colon-separated)
-if [ -n "${SANDBOX_ALLOWED_ROOTS:-}" ]; then
+if [ "${SANDBOX_ALLOWED_ROOTS:-}" != "" ]; then
 	allowed=0
 	IFS=":" read -r -a allowed_roots <<<"$SANDBOX_ALLOWED_ROOTS"
 	for root in "${allowed_roots[@]}"; do
-		[ -z "$root" ] && continue
+		[ "$root" = "" ] && continue
 		if root_real="$(PATH="$HOST_PATH" realpath -e "$root" 2>/dev/null)"; then
 			if [[ "$PWD_REAL" == "$root_real/"* ]]; then
 				allowed=1
@@ -245,7 +242,7 @@ done
 
 # Keep SSH_AUTH_SOCK enabled by default when set to a valid socket; omit cleanly if unset/empty; fail closed if invalid
 SSH_ENV_ARGS=()
-if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+if [ "${SSH_AUTH_SOCK:-}" != "" ]; then
 	if ! SSH_SOCK_REAL="$(PATH="$HOST_PATH" realpath -e "$SSH_AUTH_SOCK" 2>/dev/null)" || [ ! -S "$SSH_SOCK_REAL" ]; then
 		die "SSH_AUTH_SOCK is set to an invalid or non-socket path: ${SSH_AUTH_SOCK}"
 	fi
@@ -256,7 +253,7 @@ fi
 
 # Generate a sanitized, high-entropy session ID for systemd unit names and RuntimeDirectory
 RAW_SLUG="$(PATH="$HOST_PATH" basename "$PWD_REAL" | PATH="$HOST_PATH" tr -cs 'A-Za-z0-9._-' '-' | PATH="$HOST_PATH" sed 's/^-*//; s/-*$//' | PATH="$HOST_PATH" cut -c1-32)"
-[ -z "$RAW_SLUG" ] && RAW_SLUG="workspace"
+[ "$RAW_SLUG" = "" ] && RAW_SLUG="workspace"
 RAND_HEX="$(PATH="$HOST_PATH" tr -d '-' </proc/sys/kernel/random/uuid | PATH="$HOST_PATH" cut -c1-12)"
 SESSION_ID="${RAW_SLUG}-${RAND_HEX}"
 UNIT_NAME="crush-sandbox-${SESSION_ID}"
@@ -266,7 +263,7 @@ PROXY_BUS="/run/user/$UID/crush-sandbox-${SESSION_ID}-bus/bus"
 # Detect PrivatePIDs support (systemd >= 258)
 SYSTEMD_VERSION="$(PATH="$HOST_PATH" systemctl --version | PATH="$HOST_PATH" awk 'NR==1 {print $2}')"
 EXTRA_SANDBOX_PROPS=()
-if [ -n "$SYSTEMD_VERSION" ] && [ "$SYSTEMD_VERSION" -ge 258 ] 2>/dev/null; then
+if [ "$SYSTEMD_VERSION" != "" ] && [ "$SYSTEMD_VERSION" -ge 258 ] 2>/dev/null; then
 	EXTRA_SANDBOX_PROPS+=("--property=PrivatePIDs=yes")
 fi
 
