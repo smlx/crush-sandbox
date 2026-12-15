@@ -93,8 +93,8 @@ done < <(compgen -A function github_pat_command_ || true)
 interactive_menu() {
 	while true; do
 		echo ""
-		printf " %-2s %-21s %-11s %s\n" "#" "Variable" "Status" "Generator Command"
-		echo "────────────────────────────────────────────────────────────────────────"
+		printf " %-2s %-25s %-11s %s\n" "#" "Variable" "Status" "Generator Command"
+		echo "────────────────────────────────────────────────────────────────────────────"
 
 		local idx=1
 		local current_category=""
@@ -118,7 +118,7 @@ interactive_menu() {
 				cmd_status="${cyan}${cmd_func}${reset}"
 			fi
 
-			printf " %-2d %-21s %b     %b\n" "$idx" "$label" "$var_status" "$cmd_status"
+			printf " %-2d %-25s %b     %b\n" "$idx" "$label" "$var_status" "$cmd_status"
 			((idx++))
 		done
 
